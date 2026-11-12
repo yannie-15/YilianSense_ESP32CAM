@@ -1,0 +1,5 @@
+# Pinned host-side capture client dependencies for reproducible setup.
+numpy==2.1.3
+opencv-python==4.10.0.84
+requests==2.32.3
+
