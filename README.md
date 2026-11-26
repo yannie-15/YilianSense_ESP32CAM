@@ -1,133 +1,90 @@
-# 衣联智感（YilianSense）ESP32-CAM 固件
+# YilianSense ESP32-CAM v0.1.0 — Portable Local Capture
 
-面向校园共享洗衣场景的非侵入式视觉采集固件。项目运行于 AI-Thinker ESP32-CAM 与 OV2640 摄像头，通过局域网 HTTP 接口提供 JPEG 图像，为本地 OpenCV 图像处理、状态识别及上层应用集成提供稳定的数据入口。
+使用 **手机 2.4 GHz 热点**，将 AI-Thinker ESP32-CAM / OV2640 拍摄的 JPEG 保存到同一热点下的电脑。默认连续运行 **60 分钟，每 4 分钟一张，共 15 张**。仅做本地采集，不使用校园网账号、云服务、视频编码或视觉识别。
 
-本仓库聚焦设备端图像采集、网络传输、运行参数配置和异常恢复，同时提供用于链路验证的 Python 客户端。图像识别算法、业务后端和终端应用可通过公开的 HTTP API 独立接入。
+当前为发布候选版；实际验证情况见 [发布审计](docs/RELEASE_READINESS.md)。编译、模拟测试与真实一小时采集分别记录。
 
-## 系统架构
-
-```text
-ESP32-CAM / OV2640
-        │  JPEG over HTTP
-        ▼
-本地边缘计算节点（Python / OpenCV）
-        │  结构化识别结果
-        ▼
-业务服务与终端应用
-```
-
-摄像头仅负责采集和传输原始图像，计算量较大的图像预处理与识别任务由本地计算节点完成，从而兼顾嵌入式设备的资源限制与算法迭代效率。
-
-## 主要功能
-
-- OV2640 JPEG 图像采集，默认 VGA（640 × 480），支持 QVGA、VGA 与 SVGA 动态切换。
-- 运行时检测 PSRAM；未检测到 PSRAM 时自动降级至单帧缓冲和较低分辨率。
-- 2.4 GHz Wi-Fi STA 连接、断线重连、指数退避及可选 AP 调试模式。
-- 单张 JPEG 抓拍和 MJPEG 实时视频流。
-- 相机亮度、对比度、方向、JPEG 质量与分辨率在线配置。
-- 摄像头初始化重试、连续取帧失败恢复、帧缓冲互斥及分级串口日志。
-- 设备健康状态、内存、PSRAM、RSSI、抓拍耗时及错误统计查询。
-- 可选补光控制模块，包含亮度限制和自动熄灭保护。
-- Python/OpenCV 联调客户端，支持图像显示、保存、请求耗时与成功率统计。
-
-## HTTP API
-
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| `GET` | `/capture` | 获取单张 JPEG 图像 |
-| `GET` | `/stream` | 重定向至 81 端口的 MJPEG 视频流 |
-| `GET` | `/health` | 查询网络、相机、内存及运行统计 |
-| `GET` | `/config` | 查询当前非敏感相机配置 |
-| `POST` | `/config` | 修改相机运行参数，需要 `X-API-Key` |
-| `GET` | `/light` | 查询补光能力与当前状态 |
-| `POST` | `/light` | 控制可选补光，需要 `X-API-Key` |
-
-完整请求格式、响应字段、状态码和重试策略参见 [HTTP API 文档](docs/API.md)。
-
-## 开发环境
-
-- PlatformIO
-- Arduino Framework for ESP32
-- `platformio/espressif32@6.12.0`
-- ArduinoJson `6.21.5`
-- Python 3.10+（电脑端联调工具）
-
-## 快速开始
-
-### 1. 准备私有配置
-
-复制配置模板：
-
-```powershell
-Copy-Item include\config.example.h include\yilian_config.h
-```
-
-Linux 或 macOS：
+## 三步启动
 
 ```bash
-cp include/config.example.h include/yilian_config.h
+git clone https://github.com/yannie-15/YilianSense_ESP32CAM.git
+cd YilianSense_ESP32CAM
+python run.py
 ```
 
-编辑 `include/yilian_config.h`，填写 2.4 GHz Wi-Fi 信息。若需要启用相机参数写入或补光控制，应同时设置不可猜测的 API Token，并显式开启副作用接口。
+私有仓库需要先获得 GitHub 访问权限。如果系统使用 `python3` 命令，请将上述 `python` 换为 `python3`。
 
-`include/yilian_config.h` 已加入 `.gitignore`，不会被提交到版本库。未创建私有配置时，工程仍可使用安全默认值编译，并启动用于调试的 AP 模式。
+首次准备：
 
-### 2. 编译与烧录
+- 安装 Python **3.10–3.13**（推荐 3.12，含 pip 和 venv）及 Git，允许联网下载依赖和 PlatformIO 工具链。
+- 手机开启 **2.4 GHz / 兼容模式**热点，电脑连接此热点；关闭会隔离客户端的设置。
+- ESP32-CAM 通过 USB 下载底板或 USB-UART 和**数据线**接电脑，安装对应串口驱动。使用稳定 5V 电源，串口逻辑电平为 3.3V。详见 [硬件说明](docs/HARDWARE.md)。
+- 首次烧录会替换板上程序。支持自动下载的底板自动处理；普通 USB-UART 需要 IO0 接 GND 后复位进入下载模式，烧录后断开 IO0-GND 并复位。脚本不会自动接线。
 
-```powershell
-pio run -e esp32cam
-pio run -e esp32cam -t upload --upload-port COMx
-pio device monitor -b 115200 -p COMx
-```
-
-首次启动后，从串口日志获取设备 IP，并依次访问：
+脚本自动建立 `.venv/`、安装固定版本依赖、识别 USB 串口和本机局域网地址、编译及烧录固件，再提示输入热点名称和隐藏密码。存在多个 USB 串口或网络地址时会列出编号供选择；不需要编辑源码或配置文件。只有蓝牙串口时会明确报错。若底板自动下载失败，脚本确认构建成功后会提示按住BOOT/IO0、按一下RST、等待1秒再松开BOOT，按Enter改用ROM下载；烧录成功后按RST启动。无需改源码或手动拼接烧录命令。
 
 ```text
-http://设备IP/health
-http://设备IP/capture
-http://设备IP/stream
+YilianSense ESP32-CAM v0.1.0 · Portable Local Capture
+[OK] 运行环境检查完成
+[OK] ESP32-CAM 协议已识别
+请输入热点名称：MyHotspot
+请输入热点密码（隐藏输入）：
+[OK] 本地接收服务已启动
+[OK] ESP32-CAM 已连接热点并通过收图地址预检
+采集时长：60分钟
+采集间隔：4分钟
+计划采集：15张
+[01/15] 图片接收成功 · captures/2026-11-26/capture_0001.jpg
+...
 ```
 
-### 3. 运行电脑端联调客户端
+这段为预期终端示例，日期会自动变化。密码输入时不显示字符。首张在开始后第 4 分钟接收，最后一张在第 60 分钟接收。采集中保持电脑唤醒、热点开启、终端和 USB 连接运行；`Ctrl+C` 停止并保留已保存图片。本版本每次运行通过 USB 配置，不支持拔掉 USB 后自动重启采集。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe scripts\capture_test.py http://设备IP
-```
-
-客户端窗口中按 `s` 保存当前图像，按 `q` 或 `Esc` 退出。长时间测试可使用 `--headless`、`--max-frames` 和 `--save-every` 等参数。
-
-## 项目结构
+## 图片保存
 
 ```text
-.
-├── include/              # 配置模板、板型定义和模块接口
-├── src/                  # 相机、网络、HTTP、补光和运行统计实现
-├── scripts/              # Python/OpenCV 联调客户端
-├── docs/                 # 部署、API、硬件与测试文档
-├── platformio.ini        # 固定版本的 PlatformIO 构建配置
-└── requirements.txt      # 电脑端 Python 依赖
+captures/
+  2026-11-26/
+    capture_0001.jpg
+    capture_0002.jpg
+  2026-11-27/
+    capture_0001.jpg
+  reports/
+    run_<local-time>_<random-id>.json
 ```
 
-## 文档
+以**电脑实际收到完整图片时的本地日期**归档；跨午夜自动换目录，同日重跑从最大编号继续。原子保存不覆盖已有文件；同一会话内上传重试按序号去重。照片文件名和日期均为 ASCII。使用本地 NTFS、APFS 或 ext4 等支持硬链接的文件系统；不支持的存储介质会返回保存错误，不会假报收图成功。请勿将采集目录放在 FAT/exFAT 盘上。
 
-- [安装、配置、烧录与首次运行](docs/SETUP.md)
-- [HTTP API 与客户端接入](docs/API.md)
-- [硬件引脚、安全与隐私](docs/HARDWARE.md)
-- [故障排查](docs/TROUBLESHOOTING.md)
-- [测试计划与结果记录](docs/TEST_PLAN.md)
+每轮完成后生成不含凭证的 JSON 报告：计划数量、实际数量、运行秒数和通过状态。只有设备报告完成、图片足数且实际时长达到设置值时才判为通过。
 
-## 安全与隐私
+## 检查与开发
 
-- 图像读取接口用于可信局域网内的开发和集成，不应直接暴露到互联网。
-- 参数修改和补光控制默认关闭；启用后仍需通过 `X-API-Key` 进行基本访问控制。
-- 普通 HTTP 无法保护同网段内的 Token 和图像内容，正式部署应增加 TLS、受控网关或隔离网络。
-- 摄像头应仅对准设备显示区域，避免采集无关人员或环境信息。
-- 不得将 GPIO 直接连接大功率 LED，也不得连接或改造洗衣机内部市电与控制电路。
+```bash
+python run.py --check
+python run.py --build
+python run.py --skip-upload
+python run.py --duration 12 --interval 4
+```
 
-## 兼容性与验证状态
+`--check` 不读取热点凭证、不烧录；`--build` 只编译。`--skip-upload` 用于板上已经烧录本版本的情况。短周期仅用于调试，不能替代正式 60 分钟验收。可通过 `--port` / `--bind` 指定存在于本机的串口/热点网卡地址，一般无需使用。
 
-当前版本已通过固定 PlatformIO 工具链的完整编译，目标硬件为常见 AI-Thinker ESP32-CAM、OV2640 和 4 MB PSRAM。不同批次及克隆板可能采用不同引脚、PSRAM 或闪光灯电路，烧录前应根据实际板卡原理图进行核对。
+完成启动依赖安装后，运行测试：
 
-编译成功不等同于完成真实环境验证。部署前仍应测试实际供电、摄像头排线、无线网络、安装角度、光照条件、断网恢复以及长时间连续运行稳定性。
+```bash
+# Windows
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+# macOS / Linux
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+根目录职责：`src/` 和 `include/` 为固件；`server/` 为图片接收和存储；`scripts/` 为构建、设备检测与会话编排；`tests/` 为自动化测试；`docs/` 为部署和审计证据；`captures/` 为不上传的实验数据。`platformio.ini` 固定开发平台及库版本，`requirements.txt` 固定 Python 运行和构建依赖。
+
+本地历史实验代码已移入被 Git 忽略的 `待处理/`，原采集数据、旧发行包和本机工具缓存仍保留在原目录，均不进入发布内容。协作者全新 Clone 无需这些目录。
+
+## 连接与凭证
+
+热点名称、密码和每轮随机鉴权 Token 仅用于本次运行，经 USB 传给设备。固件不将其保存到 NVS/Flash，也不包含本地 `include/yilian_config.h`。固件完成或收到停止命令后清理会话配置；电脑进程退出释放其内存。不记录原始串口内容或请求凭证，采集数据和运行报告不上传 Git。
+
+JPEG 使用手机热点局域网内的 HTTP 传输，Token 用于会话鉴权，**不提供加密**。仅在自己的受控热点中使用，不做公网端口映射。Windows/macOS 防火墙首次可能请求允许 Python 入站连接；应仅允许当前可信网络，不需要关闭整个防火墙。
+
+遇到问题见 [部署细节](docs/SETUP.md)、[故障排查](docs/TROUBLESHOOTING.md)、[设备协议](docs/API.md) 和 [测试计划](docs/TEST_PLAN.md)。

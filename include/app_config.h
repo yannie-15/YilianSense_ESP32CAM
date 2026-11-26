@@ -1,15 +1,9 @@
 #pragma once
 
-// 使用项目唯一文件名，避免与 Arduino/ESP-IDF 内部的 config.h 冲突。
-// 私有配置优先；没有 yilian_config.h 时使用可安全编译的模板默认值。
-#if __has_include("yilian_config.h")
-#include "yilian_config.h"
-#define YILIAN_USING_PRIVATE_CONFIG 1
-#else
+// The portable release never compiles local credentials into firmware.
+// Wi-Fi credentials are supplied over USB at runtime and held in RAM only.
 #include "config.example.h"
 #define YILIAN_USING_PRIVATE_CONFIG 0
-#pragma message("YilianSense: include/yilian_config.h not found; using safe development defaults")
-#endif
 
 #ifndef YILIAN_FIRMWARE_VERSION
 #define YILIAN_FIRMWARE_VERSION "0.1.0"

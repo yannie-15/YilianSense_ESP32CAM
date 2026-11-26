@@ -1,14 +1,10 @@
 #pragma once
 
-// 复制为 include/yilian_config.h 后再填写。私有文件已被 .gitignore 忽略。
-// 留空 SSID 时固件不会尝试 STA，而会直接启动开发用 AP。
-#define YILIAN_WIFI_SSID ""
-#define YILIAN_WIFI_PASSWORD ""
-
-// STA 连接失败时启动临时 AP。校园网网页认证通常不适用于 ESP32。
-#define YILIAN_ENABLE_AP_FALLBACK 1
+// Public hardware defaults only. Use python run.py for runtime Wi-Fi setup.
+// No AP, campus network, or compile-time Wi-Fi credential configuration.
+#define YILIAN_ENABLE_AP_FALLBACK 0
 #define YILIAN_AP_SSID "YilianSense-Setup"
-#define YILIAN_AP_PASSWORD "yilian123"
+#define YILIAN_AP_PASSWORD ""
 #define YILIAN_KEEP_AP_WHEN_STA_CONNECTED 0
 
 // 副作用接口默认关闭。启用时请使用至少 12 字符、不可提交到 Git 的随机令牌。
