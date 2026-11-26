@@ -25,7 +25,7 @@ import warnings
 from PIL import Image, UnidentifiedImageError
 
 
-_CAPTURE_NAME = re.compile(r"capture_([0-9]+)\.jpg\Z")
+_CAPTURE_NAME = re.compile(r"capture_([0-9]{2}-[0-9]{2})_([0-9]+)\.jpg\Z")
 _SEQUENCE = re.compile(r"[1-9][0-9]*\Z")
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
@@ -61,16 +61,19 @@ def _save_daily(output_dir: Path, payload: bytes, received_at: datetime) -> Path
     A hard link is the portable no-replace atomic publication operation on the
     local NTFS/APFS/ext4 filesystems. An unsupported filesystem produces a clear
     storage error instead of silently weakening the no-overwrite guarantee.
+    Names use the local receive minute and a counter that resumes across
+    sessions for that minute. Legacy daily-only names remain untouched.
     """
     day = output_dir / received_at.strftime("%Y-%m-%d")
     day.mkdir(parents=True, exist_ok=True)
     if day.is_symlink() or day.resolve().parent != output_dir:
         raise OSError("Capture date directory must stay inside output directory")
+    minute = received_at.strftime("%H-%M")
     largest = 0
     for item in day.iterdir():
         match = _CAPTURE_NAME.fullmatch(item.name)
-        if match:
-            largest = max(largest, int(match.group(1)))
+        if match and match.group(1) == minute:
+            largest = max(largest, int(match.group(2)))
     temporary = day / (".capture_" + uuid.uuid4().hex + ".part")
     try:
         with temporary.open("xb") as stream:
@@ -79,7 +82,7 @@ def _save_daily(output_dir: Path, payload: bytes, received_at: datetime) -> Path
             os.fsync(stream.fileno())
         while True:
             largest += 1
-            destination = day / f"capture_{largest:04d}.jpg"
+            destination = day / f"capture_{minute}_{largest:02d}.jpg"
             try:
                 os.link(temporary, destination)
                 return destination

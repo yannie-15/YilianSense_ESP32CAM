@@ -8,7 +8,7 @@ they are not evidence of a real ESP32, Wi-Fi link or 60-minute hardware run.
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 import http.client
 import io
 import json
@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from scripts import launcher
+from server.receiver import CaptureServer
 
 
 class BoardSerial:
@@ -204,6 +205,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 return fictional_password
 
             with ExitStack() as patches:
+                patches.enter_context(patch("server.receiver.CaptureServer", side_effect=lambda *args, **kwargs:
+                    CaptureServer(*args, **kwargs, clock=lambda: datetime(2026, 11, 26, 10) + timedelta(seconds=clock.now))))
                 # Bind only loopback; no real hotspot interface is required.
                 patches.enter_context(patch.object(launcher, "select_address", return_value="127.0.0.1"))
                 patches.enter_context(patch.object(launcher.list_ports, "comports", return_value=[bridge]))
@@ -224,7 +227,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertTrue(board.closed)
             self.assertFalse(board.running)
             pictures = sorted((root / "captures").rglob("*.jpg"))
-            self.assertEqual(["capture_0001.jpg", "capture_0002.jpg"], [p.name for p in pictures])
+            self.assertEqual(["capture_10-00_01.jpg", "capture_10-00_02.jpg"], [p.name for p in pictures])
             for picture in pictures:
                 with Image.open(picture) as image:
                     image.load()
@@ -244,6 +247,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
         args = SimpleNamespace(duration=duration, interval=interval, bind=None, port=None,
                                build=False, check=False, skip_upload=True)
         with ExitStack() as patches:
+            patches.enter_context(patch("server.receiver.CaptureServer", side_effect=lambda *args, **kwargs:
+                CaptureServer(*args, **kwargs, clock=lambda: datetime(2026, 11, 26, 10) + timedelta(seconds=clock.now))))
             patches.enter_context(patch.object(launcher, "select_address", return_value="127.0.0.1"))
             patches.enter_context(patch.object(launcher, "select_port", return_value="FAKE-USB"))
             patches.enter_context(patch.object(launcher, "confirm_capture", return_value=True))
@@ -268,8 +273,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(report["elapsed_seconds"], 3600)
             files = sorted((root / "captures").rglob("*.jpg"))
             self.assertEqual(15, len(files))
-            self.assertEqual("capture_0001.jpg", files[0].name)
-            self.assertEqual("capture_0015.jpg", files[-1].name)
+            self.assertEqual("capture_10-04_01.jpg", files[0].name)
+            self.assertEqual("capture_11-00_01.jpg", files[-1].name)
             for picture in files:
                 with Image.open(picture) as image:
                     image.load()

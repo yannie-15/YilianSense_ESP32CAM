@@ -93,14 +93,15 @@ class ReceiverTests(unittest.TestCase):
         self.assertFalse(self.receiver.ready_event.is_set())
 
     def test_daily_names_follow_receive_date_across_midnight(self):
+        self.now = datetime(2026, 11, 26, 23, 59, 59)
         self.hello()
         self.assertEqual(201, self.request("/capture", self.picture)[0])
-        first = self.root / "2026-11-26" / "capture_0001.jpg"
+        first = self.root / "2026-11-26" / "capture_23-59_01.jpg"
         self.assertEqual(self.picture, first.read_bytes())
         self.now = datetime(2026, 11, 27, 0, 0, 1)
         self.assertEqual(201, self.request("/capture", self.picture,
                                          {"X-Capture-Sequence": "2"})[0])
-        second = self.root / "2026-11-27" / "capture_0001.jpg"
+        second = self.root / "2026-11-27" / "capture_00-00_01.jpg"
         self.assertEqual(self.picture, second.read_bytes())
         self.assertTrue(first.name.isascii())
         self.assertTrue(second.parent.name.isascii())
@@ -108,16 +109,91 @@ class ReceiverTests(unittest.TestCase):
     def test_existing_files_and_repeated_runs_are_never_overwritten(self):
         day = self.root / "2026-11-26"
         day.mkdir()
-        existing = day / "capture_0004.jpg"
+        existing = day / "capture_10-00_04.jpg"
         existing.write_bytes(b"existing experiment data")
         self.hello()
         self.assertEqual(201, self.request("/capture", self.picture)[0])
         self.assertEqual(b"existing experiment data", existing.read_bytes())
-        self.assertEqual(self.picture, (day / "capture_0005.jpg").read_bytes())
+        self.assertEqual(self.picture, (day / "capture_10-00_05.jpg").read_bytes())
         with CaptureServer(self.root, clock=lambda: self.now, expected_count=1) as another:
             self.hello(another)
             self.assertEqual(201, self.request("/capture", self.picture, server=another)[0])
-        self.assertEqual(self.picture, (day / "capture_0006.jpg").read_bytes())
+        self.assertEqual(self.picture, (day / "capture_10-00_06.jpg").read_bytes())
+
+    def test_ten_second_captures_use_six_numbers_inside_one_minute(self):
+        with CaptureServer(self.root, clock=lambda: self.now, expected_count=6) as another:
+            self.hello(another)
+            for sequence, second in enumerate(range(0, 60, 10), 1):
+                self.now = datetime(2026, 11, 26, 10, 0, second)
+                self.assertEqual(201, self.request(
+                    "/capture", self.picture, {"X-Capture-Sequence": str(sequence)},
+                    server=another,
+                )[0])
+            self.assertEqual(6, another.received_count)
+            self.assertTrue(another.complete_event.wait(1))
+        files = sorted((self.root / "2026-11-26").glob("*.jpg"))
+        self.assertEqual([f"capture_10-00_{number:02d}.jpg" for number in range(1, 7)],
+                         [picture.name for picture in files])
+        self.assertTrue(all(picture.read_bytes() == self.picture for picture in files))
+
+    def test_minute_and_hour_changes_start_a_new_minute_number(self):
+        self.hello()
+        for sequence, received_at in enumerate((datetime(2026, 11, 26, 10, 59, 59),
+                                               datetime(2026, 11, 26, 11, 0, 0),
+                                               datetime(2026, 11, 26, 11, 1, 0)), 1):
+            self.now = received_at
+            self.assertEqual(201, self.request(
+                "/capture", self.picture, {"X-Capture-Sequence": str(sequence)},
+            )[0])
+        self.assertEqual(["capture_10-59_01.jpg", "capture_11-00_01.jpg", "capture_11-01_01.jpg"],
+                         sorted(picture.name for picture in self.root.rglob("*.jpg")))
+
+    def test_clock_returning_to_an_existing_minute_continues_its_number(self):
+        self.hello()
+        for sequence, minute in enumerate((0, 1, 0), 1):
+            self.now = datetime(2026, 11, 26, 10, minute, 10)
+            self.assertEqual(201, self.request(
+                "/capture", self.picture, {"X-Capture-Sequence": str(sequence)},
+            )[0])
+        self.assertEqual(["capture_10-00_01.jpg", "capture_10-00_02.jpg", "capture_10-01_01.jpg"],
+                         sorted(picture.name for picture in self.root.rglob("*.jpg")))
+
+    def test_legacy_daily_names_are_preserved_and_do_not_set_minute_number(self):
+        day = self.root / "2026-11-26"
+        day.mkdir()
+        legacy = {day / "capture_0001.jpg": b"first historical experiment",
+                  day / "capture_9999.jpg": b"last historical experiment"}
+        for picture, content in legacy.items():
+            picture.write_bytes(content)
+        self.hello()
+        for sequence in (1, 2):
+            self.assertEqual(201, self.request(
+                "/capture", self.picture, {"X-Capture-Sequence": str(sequence)},
+            )[0])
+        for picture, content in legacy.items():
+            self.assertEqual(content, picture.read_bytes())
+        self.assertEqual(self.picture, (day / "capture_10-00_01.jpg").read_bytes())
+        self.assertEqual(self.picture, (day / "capture_10-00_02.jpg").read_bytes())
+        self.assertEqual(4, len(list(day.glob("*.jpg"))))
+
+    def test_minute_numbers_beyond_two_digits_follow_numeric_maximum(self):
+        day = self.root / "2026-11-26"
+        day.mkdir()
+        existing = {day / "capture_10-00_99.jpg": b"existing 99",
+                    day / "capture_10-00_101.jpg": b"existing 101",
+                    day / "capture_09-59_999.jpg": b"another minute"}
+        for picture, content in existing.items():
+            picture.write_bytes(content)
+        self.hello()
+        for sequence in (1, 2):
+            self.assertEqual(201, self.request(
+                "/capture", self.picture, {"X-Capture-Sequence": str(sequence)},
+            )[0])
+        self.assertEqual(self.picture, (day / "capture_10-00_102.jpg").read_bytes())
+        self.assertEqual(self.picture, (day / "capture_10-00_103.jpg").read_bytes())
+        self.assertFalse((day / "capture_10-00_100.jpg").exists())
+        for picture, content in existing.items():
+            self.assertEqual(content, picture.read_bytes())
 
     def test_lost_ack_retry_is_idempotent_even_after_midnight(self):
         self.hello()
@@ -195,7 +271,7 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual([], list(self.root.rglob("*.part")))
         self.assertEqual(201, self.request("/capture", self.picture)[0])
 
-    def test_parallel_sessions_cannot_overwrite_the_same_daily_number(self):
+    def test_parallel_sessions_cannot_overwrite_the_same_minute_number(self):
         self.hello()
         with CaptureServer(self.root, clock=lambda: self.now, expected_count=1) as another:
             self.hello(another)
@@ -206,7 +282,8 @@ class ReceiverTests(unittest.TestCase):
                 ))
         self.assertEqual([201, 201], replies)
         files = sorted(self.root.rglob("*.jpg"))
-        self.assertEqual(["capture_0001.jpg", "capture_0002.jpg"], [item.name for item in files])
+        self.assertEqual(["capture_10-00_01.jpg", "capture_10-00_02.jpg"],
+                         [item.name for item in files])
         self.assertTrue(all(item.read_bytes() == self.picture for item in files))
 
     def test_no_request_or_token_is_written_to_stderr(self):
