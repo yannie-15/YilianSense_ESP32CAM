@@ -137,6 +137,107 @@ class BoardSerial:
 
 
 class ProtocolIntegrationTests(unittest.TestCase):
+    def test_first_time_wizard_guides_buttons_then_confirms_and_saves_real_http_images(self):
+        # The external tool processes, physical USB link and user input are
+        # simulated. Setup/build, button guidance, reconnect handshake,
+        # credentials validation, start confirmation and receiver stay real.
+        from test_upload import stage_artifacts
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "首次使用 项目"
+            root.mkdir()
+            clock = SimpleNamespace(now=0.0)
+            board = BoardSerial(clock)
+            bridge = SimpleNamespace(device="FAKE-USB", vid=0x0843, pid=0x5740,
+                                     description="Simulated USB serial device")
+            args = SimpleNamespace(duration=8, interval=4, bind=None, port=None,
+                                   build=False, check=False, skip_upload=False)
+            timeline = []
+            commands = []
+            entered = []
+            fictional_ssid = "FictionalPhone"
+            fictional_password = "fictional-password"
+
+            def tool(command, **options):
+                commands.append(command)
+                self.assertEqual(root, options["cwd"])
+                if len(commands) == 1:
+                    self.assertEqual(command, [launcher.sys.executable, "-m", "platformio",
+                                               "run", "-e", "esp32cam"])
+                    self.assertEqual([], entered)
+                    timeline.append("compile")
+                    stage_artifacts(root)
+                elif len(commands) == 2:
+                    self.assertEqual(["boot"], entered)
+                    self.assertFalse(board.running)
+                    self.assertIn("write_flash", command)
+                    self.assertIn("--no-stub", command)
+                    for flag in ("--before", "--after"):
+                        self.assertEqual("no_reset", command[command.index(flag) + 1])
+                    self.assertEqual("FAKE-USB", command[command.index("--port") + 1])
+                    timeline.append("flash")
+                else:
+                    self.fail("Unexpected extra build or flashing process")
+                return 0
+
+            def enter(prompt):
+                stage = ("boot", "reset", "ssid", "capture")[len(entered)]
+                if stage == "boot":
+                    self.assertEqual(["compile"], timeline)
+                elif stage == "reset":
+                    self.assertEqual(["compile", "boot", "flash"], timeline)
+                elif stage == "ssid":
+                    self.assertIsNone(board.configuration)
+                elif stage == "capture":
+                    self.assertEqual(2, board.planned)
+                    self.assertIn(("/hello", None, 200), board.statuses)
+                    self.assertFalse(board.running)
+                    self.assertEqual([], list((root / "captures").rglob("*.jpg")))
+                    self.assertIn("password_hidden", timeline)
+                entered.append(stage)
+                timeline.append(stage)
+                return fictional_ssid if stage == "ssid" else ""
+
+            def hidden_password(prompt):
+                self.assertEqual(["boot", "reset", "ssid"], entered)
+                timeline.append("password_hidden")
+                return fictional_password
+
+            with ExitStack() as patches:
+                # Bind only loopback; no real hotspot interface is required.
+                patches.enter_context(patch.object(launcher, "select_address", return_value="127.0.0.1"))
+                patches.enter_context(patch.object(launcher.list_ports, "comports", return_value=[bridge]))
+                patches.enter_context(patch.object(launcher.serial, "Serial", return_value=board))
+                patches.enter_context(patch.object(launcher.subprocess, "call", side_effect=tool))
+                patches.enter_context(patch.object(launcher.sys.stdin, "isatty", return_value=True))
+                patches.enter_context(patch("builtins.input", side_effect=enter))
+                patches.enter_context(patch.object(launcher.getpass, "getpass", side_effect=hidden_password))
+                patches.enter_context(patch.object(launcher.time, "monotonic", lambda: clock.now))
+                output = patches.enter_context(redirect_stdout(io.StringIO()))
+                result = launcher.run(args, root)
+
+            self.assertEqual(0, result)
+            self.assertEqual(["compile", "boot", "flash", "reset", "ssid",
+                              "password_hidden", "capture"], timeline)
+            self.assertEqual(["boot", "reset", "ssid", "capture"], entered)
+            self.assertEqual(2, len(commands))
+            self.assertTrue(board.closed)
+            self.assertFalse(board.running)
+            pictures = sorted((root / "captures").rglob("*.jpg"))
+            self.assertEqual(["capture_0001.jpg", "capture_0002.jpg"], [p.name for p in pictures])
+            for picture in pictures:
+                with Image.open(picture) as image:
+                    image.load()
+                    self.assertEqual((32, 24), image.size)
+            reports = list((root / "captures" / "reports").glob("*.json"))
+            self.assertEqual(1, len(reports))
+            report = json.loads(reports[0].read_text("utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual((2, 2), (report["planned"], report["received"]))
+            self.assertGreaterEqual(report["elapsed_seconds"], 8)
+            for secret in (fictional_password, board.configuration["token"]):
+                self.assertNotIn(secret, output.getvalue() + json.dumps(report))
+
     def simulate(self, root, duration, interval, **board_options):
         clock = SimpleNamespace(now=0.0)
         board = BoardSerial(clock, **board_options)
@@ -145,6 +246,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
         with ExitStack() as patches:
             patches.enter_context(patch.object(launcher, "select_address", return_value="127.0.0.1"))
             patches.enter_context(patch.object(launcher, "select_port", return_value="FAKE-USB"))
+            patches.enter_context(patch.object(launcher, "confirm_capture", return_value=True))
             patches.enter_context(patch.object(launcher, "credentials",
                                               return_value=("FictionalPhone", "fictional-password")))
             patches.enter_context(patch.object(launcher.serial, "Serial", return_value=board))

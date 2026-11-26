@@ -112,7 +112,7 @@ class DiscoveryAndCredentialsTests(unittest.TestCase):
                     launcher.select_address(address)
 
     def test_multiple_adapters_require_choice_and_invalid_choice_reprompts(self):
-        candidates = [("ethernet", "10.0.0.2"), ("wifi", "192.168.43.2")]
+        candidates = [("wifi-one", "10.0.0.2"), ("wifi-two", "192.168.43.2")]
         with patch.object(launcher, "network_candidates", return_value=candidates), \
                 patch.object(launcher.sys.stdin, "isatty", return_value=True), \
                 patch("builtins.input", side_effect=["0", "nonsense", "2"]), redirect_stdout(io.StringIO()):
@@ -235,7 +235,7 @@ class DeviceProtocolTests(unittest.TestCase):
     def test_wait_timeout_and_serial_open_failure_have_useful_errors(self):
         device = self.device()
         with patch.object(launcher.time, "monotonic", side_effect=[0, 0, 2]):
-            with self.assertRaisesRegex(RuntimeError, "超时"):
+            with self.assertRaisesRegex(RuntimeError, "RESET"):
                 device.wait("ready", 1)
         with patch.object(launcher.serial, "Serial", side_effect=launcher.serial.SerialException("busy")):
             with self.assertRaisesRegex(RuntimeError, "串口"):
@@ -288,6 +288,7 @@ class CaptureRunTests(unittest.TestCase):
         class FakeDevice:
             def __init__(self, port):
                 self.port, self.commands, self.index, self.closed = port, [], 0, False
+                self.serial = SimpleNamespace(close=self.close)
                 state.device = self
 
             def send(self, command, **fields):
@@ -325,8 +326,9 @@ class CaptureRunTests(unittest.TestCase):
         self.addCleanup(patches.close)
         patches.enter_context(patch.object(launcher, "select_address", return_value="192.168.43.2"))
         patches.enter_context(patch.object(launcher, "select_port", return_value="COM-DUMMY"))
-        patches.enter_context(patch.object(launcher, "build"))
+        patches.enter_context(patch.object(launcher, "build", return_value=None))
         patches.enter_context(patch.object(launcher, "Device", FakeDevice))
+        patches.enter_context(patch.object(launcher, "confirm_capture", return_value=True))
         patches.enter_context(patch.object(launcher, "credentials", return_value=("FictionalHotspot", "dummy-secret-password")))
         patches.enter_context(patch.object(launcher.time, "monotonic", clock.monotonic))
         patches.enter_context(patch.object(launcher.secrets, "token_hex", side_effect=lambda size: "a" * (size * 2)))

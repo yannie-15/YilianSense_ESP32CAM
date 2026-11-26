@@ -23,6 +23,34 @@ USB_BRIDGES = {(0x1A86, 0x7523), (0x1A86, 0x5523), (0x10C4, 0xEA60),
 LAN_NETWORKS = [ipaddress.ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
 
+class UserCancelled(Exception):
+    """The user left the setup wizard before starting capture."""
+
+
+def confirm_action(prompt: str) -> bool:
+    if not sys.stdin.isatty():
+        raise RuntimeError("请在终端窗口直接运行 python run.py，按提示操作；不能通过管道自动确认。")
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except EOFError:
+            return False
+        if answer in {"", "y", "yes", "是", "继续", "开始"}:
+            return True
+        if answer in {"n", "no", "q", "否", "取消", "退出"}:
+            return False
+        print("请直接按Enter（回车键）继续，或输入n再按Enter取消。")
+
+
+def wait_for_action(prompt: str) -> None:
+    if not confirm_action(prompt):
+        raise UserCancelled()
+
+
+def confirm_capture() -> bool:
+    return confirm_action("现在开始拍照并自动保存到电脑吗？按Enter开始，输入n取消：")
+
+
 def private_ipv4(address: str) -> bool:
     try:
         ip = ipaddress.IPv4Address(address)
@@ -61,8 +89,21 @@ def select_address(requested: str | None) -> str:
         if not private_ipv4(requested) or requested not in [ip for _, ip in candidates]:
             raise RuntimeError("--bind 必须是本机已启用网卡的局域网IPv4地址。")
         return requested
-    return choose(candidates, lambda row: f"{row[0]} · {row[1]}",
-                  "请选择连接手机热点的网卡；若列表为空，请先让电脑连接手机的2.4GHz热点。")[1]
+    # A VM/VPN address is often active alongside the only real Wi-Fi adapter.
+    # Prefer a uniquely identifiable Wi-Fi interface; ambiguous real adapters
+    # still require a choice, never a guessed IP or a fixed address.
+    virtual_names = ("virtual", "vmware", "vmnet", "vethernet", "wsl", "docker", "loopback",
+                     "vpn", "utun", "vbox", "tailscale", "zerotier")
+    wifi = [row for row in candidates
+            if any(term in row[0].lower() for term in ("wi-fi", "wifi", "wlan", "wireless", "无线"))
+            or row[0].lower().startswith(("wlp", "wlx"))]
+    wifi = [row for row in wifi if not any(term in row[0].lower() for term in virtual_names)]
+    if len(wifi) == 1:
+        print(f"[OK] 已自动找到电脑的无线网络连接：{wifi[0][0]}", flush=True)
+        return wifi[0][1]
+    return choose(candidates, lambda row: f"{row[0]}（地址由程序填写：{row[1]}）",
+                  "请选择电脑连接手机热点时使用的网络，通常名称含Wi-Fi、WLAN或无线。\n"
+                  "不要选择VMware、WSL等虚拟网络；若列表为空，请先让电脑连接手机的2.4GHz热点。")[1]
 
 
 def serial_candidates() -> list:
@@ -78,9 +119,13 @@ def select_port(requested: str | None) -> str:
         if requested not in [port.device for port in list_ports.comports()]:
             raise RuntimeError("指定串口不存在；请检查USB数据线、转串口驱动和设备连接。")
         return requested
-    return choose(serial_candidates(), lambda port: f"{port.device} · {port.description}",
-                  "请选择ESP32-CAM的USB转串口；若无候选项，请检查USB数据线、驱动和供电。\n"
-                  "ESP32-CAM原板不自带USB，需要USB转串口底板。关闭占用串口的监视器。").device
+    candidates = serial_candidates()
+    if not candidates:
+        raise RuntimeError("电脑还没检测到ESP32-CAM的USB连接。请用能传数据的USB线把板子接到电脑，"
+                           "等待驱动安装完成，并关闭其他连接板子的程序。")
+    return choose(candidates, lambda port: f"{port.description}（设备编号：{port.device}）",
+                  "请选择刚用USB连接的ESP32-CAM。若不清楚，请先拔掉其他USB串口设备再重试。\n"
+                  "若无候选项，请检查USB数据线、驱动和供电；关闭其他正在连接这块板的程序。").device
 
 
 class Device:
@@ -129,8 +174,20 @@ class Device:
             if value and value.get("event") == "error":
                 if value.get("code") == "camera_startup_failed":
                     raise RuntimeError("相机在热点连接后的取帧预检失败；检查相机排线和供电后重试，本轮尚未开始。")
+                if value.get("code") == "receiver_unreachable":
+                    raise RuntimeError("板子暂时无法把数据送到电脑。请确认电脑也连着同一个手机热点，"
+                                       "并允许Python通过当前热点网络；不需要重新烧录。")
+                if value.get("code") == "receiver_not_ready":
+                    raise RuntimeError("热点连接已中断，本轮尚未开始。请保持手机热点开启，"
+                                       "运行 python run.py --skip-upload 重新连接。")
                 raise RuntimeError("设备拒绝操作，请确认烧录本版本、相机连接与参数范围。")
-        raise RuntimeError(f"等待设备 {event} 超时：检查复位/IO0、热点2.4GHz、密码、局域网隔离和防火墙。")
+        hints = {
+            "ready": "板子还没有启动程序。请松开BOOT，只按一下RESET；仍无响应时正常拔插USB，不按任何键。",
+            "configured": "未收到板子的设置确认。请保持USB连接，关闭其他连接板子的程序后重试。",
+            "reachable": "板子未能连接电脑。确认电脑和板子使用同一个2.4GHz手机热点，核对热点密码并允许Python局域网通信。",
+            "started": "相机准备超时，本轮尚未开始。请检查相机排线和稳定5V供电后重试。",
+        }
+        raise RuntimeError(hints.get(event, "等待板子回应超时，请检查USB连接和供电。"))
 
     def close(self) -> None:
         try:
@@ -139,21 +196,55 @@ class Device:
             self.serial.close()
 
 
-def build(root: Path, port: str | None = None) -> None:
+def find_reconnected_port() -> str:
+    print("正在查找USB设备，电脑识别新插入的设备可能需要几秒……", flush=True)
+    while True:
+        for attempt in range(16):
+            try:
+                return select_port(None)
+            except RuntimeError:
+                if not sys.stdin.isatty():
+                    raise
+                if attempt < 15:
+                    time.sleep(0.5)
+        print("仍未找到USB设备。请确认使用数据线并等待驱动安装完成，程序会保留当前进度。", flush=True)
+        wait_for_action("检查后按Enter再次查找，输入n取消：")
+
+
+def connect_device(port: str) -> Device:
+    while True:
+        device = None
+        try:
+            print("正在确认板子已经启动，请稍等……", flush=True)
+            device = Device(port)
+            ready = device.wait("ready", 12, hello=True)
+        except (OSError, RuntimeError):
+            if device is not None:
+                device.serial.close()
+            print("尚未收到板子的启动确认，当前还没有开始拍照。\n"
+                  "1. 松开BOOT和RESET。\n"
+                  "2. 只按一下RESET，不要按BOOT。\n"
+                  "3. 如果仍无响应，将USB拔下再正常插回，不按任何键。", flush=True)
+            wait_for_action("完成后按Enter自动重新查找板子，输入n取消：")
+            port = find_reconnected_port()
+            continue
+        if ready.get("firmware") != "0.1.0":
+            device.serial.close()
+            raise RuntimeError("板子里的程序与本项目不匹配。请运行 python run.py，按BOOT/RESET提示重新安装。")
+        print("[OK] 板子已启动并与电脑连接成功", flush=True)
+        return device
+
+
+def build(root: Path, port: str | None = None) -> str | None:
     build_command = [sys.executable, "-m", "platformio", "run", "-e", "esp32cam"]
-    command = list(build_command)
-    if port:
-        command += ["-t", "upload", "--upload-port", port]
-        print("正在编译并烧录。手动底板请按README将IO0接GND并复位进入下载模式。", flush=True)
+    print("正在自动准备板子程序。首次需要下载工具，可能等待几分钟。\n"
+          "下面的英文安装/编译信息无需操作；请等到出现按键指引再按板子。", flush=True)
     environment = dict(__import__("os").environ, PLATFORMIO_CORE_DIR=str(root / ".platformio"))
-    if subprocess.call(command, cwd=root, env=environment) == 0:
-        return
-    if not port or not sys.stdin.isatty():
-        raise RuntimeError("固件编译/烧录失败。检查网络、工具链、USB驱动及下载模式（IO0接GND后复位）。")
-    # The combined build/upload may fail during compilation. Never flash a
-    # stale binary on that path: independently require a successful build.
     if subprocess.call(build_command, cwd=root, env=environment) != 0:
-        raise RuntimeError("固件编译失败，未尝试手动烧录；请先修复构建错误。")
+        raise RuntimeError("板子程序准备失败，尚未烧录。请检查网络是否可下载依赖，保留上方错误信息后重试。")
+    print("[OK] 板子程序已准备好", flush=True)
+    if port is None:
+        return None
     core = root / ".platformio" / "packages"
     artifacts = root / ".pio" / "build" / "esp32cam"
     images = [("0x1000", artifacts / "bootloader.bin"),
@@ -163,16 +254,33 @@ def build(root: Path, port: str | None = None) -> None:
     esptool = core / "tool-esptoolpy" / "esptool.py"
     if not esptool.is_file() or any(not image.is_file() for _, image in images):
         raise RuntimeError("手动烧录工具或构建产物缺失，请重新构建后重试。")
-    print("自动下载失败，将使用ROM下载方式。按住BOOT/IO0，按一下RST，等待1秒后松开BOOT；不要再复位。", flush=True)
-    input("完成后按Enter继续烧录：")
-    manual = [sys.executable, str(esptool), "--chip", "esp32", "--port", port,
-              "--baud", "115200", "--before", "no_reset", "--after", "no_reset", "--no-stub",
-              "write_flash", "--flash_mode", "dio", "--flash_freq", "40m", "--flash_size", "4MB"]
-    for offset, image in images:
-        manual += [offset, str(image)]
-    if subprocess.call(manual, cwd=root, env=environment) != 0:
-        raise RuntimeError("ROM烧录失败；检查BOOT/RST操作、USB串口与供电。已有采集数据保留。")
-    input("ROM烧录完成。松开BOOT/断开IO0-GND，按一下RST启动，然后按Enter继续：")
+    if not sys.stdin.isatty():
+        raise RuntimeError("烧录需要按BOOT/RESET并在终端确认。请在终端直接运行 python run.py。")
+    while True:
+        print("\n现在把程序安装到板子（烧录）。只用BOOT和RESET两个按键，不需要接跳线。\n"
+              "1. 保持USB连接。\n"
+              "2. 按住BOOT，一直不要松手。\n"
+              "3. 保持按住BOOT，按一下RESET，再松开RESET。\n"
+              "4. 等待约1秒，再松开BOOT。\n"
+              "5. 现在不要再按RESET，也不要拔USB。\n"
+              "RESET有些板上标作RST，指的是同一个复位按键。", flush=True)
+        wait_for_action("按键操作完成后按Enter，程序会自动烧录；输入n取消：")
+        manual = [sys.executable, str(esptool), "--chip", "esp32", "--port", port,
+                  "--baud", "115200", "--before", "no_reset", "--after", "no_reset", "--no-stub",
+                  "write_flash", "--flash_mode", "dio", "--flash_freq", "40m", "--flash_size", "4MB"]
+        for offset, image in images:
+            manual += [offset, str(image)]
+        print("正在烧录，请不要拔USB或按任何按键。下面的百分比可能重复从0开始，这是分段写入。", flush=True)
+        if subprocess.call(manual, cwd=root, env=environment) == 0:
+            break
+        print("这次烧录没有完成。请检查数据线与供电，随后重新按上述BOOT/RESET顺序操作。\n"
+              "可以重试；已有照片不会被覆盖。", flush=True)
+        wait_for_action("准备重试请按Enter，程序会重新查找板子；输入n取消：")
+        port = find_reconnected_port()
+    print("[OK] 程序已写入并校验成功。接下来启动板子，不是进入烧录模式。\n"
+          "松开所有按键，只按一下RESET，不要按BOOT。", flush=True)
+    wait_for_action("按过RESET后按Enter，程序会自动连接板子；输入n取消：")
+    return port
 
 
 def credentials() -> tuple[str, str]:
@@ -202,20 +310,16 @@ def run(args, root: Path) -> int:
         build(root)
         return 0
     address = select_address(args.bind)
-    port = select_port(args.port)
-    print(f"[OK] 运行环境检查完成 · 接收地址 {address} · 串口 {port}", flush=True)
+    port = select_port(args.port) if args.port or args.check else find_reconnected_port()
+    print("[OK] 电脑网络与USB连接检查完成", flush=True)
     if args.check:
+        print(f"接收地址：{address} · USB设备编号：{port}")
         print("USB转串口候选已发现；设备型号需烧录握手后确认。")
         return 0
     if not args.skip_upload:
-        build(root, port)
-        print("[OK] 烧录完成，等待设备握手……", flush=True)
-    device = Device(port)
+        port = build(root, port) or port
+    device = connect_device(port)
     try:
-        ready = device.wait("ready", 45, hello=True)
-        if ready.get("firmware") != "0.1.0":
-            raise RuntimeError("设备固件版本不匹配，请重新运行并取消 --skip-upload。")
-        print("[OK] ESP32-CAM 协议已识别", flush=True)
         ssid, password = credentials()
         from server.receiver import CaptureServer
         planned = args.duration // args.interval
@@ -237,15 +341,21 @@ def run(args, root: Path) -> int:
                 raise RuntimeError("设备尚未通过本地HTTP连通性检查；检查热点隔离与系统防火墙。")
             print("[OK] ESP32-CAM 已连接热点并通过收图地址预检", flush=True)
             print(f"采集时长：{display_duration(args.duration)}\n采集间隔：{display_duration(args.interval)}\n"
-                  f"计划采集：{planned}张\n保存目录：captures/{datetime.now():%Y-%m-%d}/\n"
-                  "第一张将在一个采集间隔后接收。采集中保持此终端、电脑和USB连接运行。", flush=True)
+                  f"计划采集：{planned}张\n保存目录：{root / 'captures' / datetime.now().strftime('%Y-%m-%d')}\n"
+                  "当前还没有开始拍照。开始后会自动保存图片，不需要再运行下载命令。", flush=True)
+            if not confirm_capture():
+                print("已取消，本轮没有开始拍照；已有照片保留。", flush=True)
+                return 0
             device.send("start")
             device.wait("started", 30)
             started = time.monotonic()
             started_local = datetime.now().isoformat()
-            print("[OK] 相机已通过实际取帧预检，开始采集计时", flush=True)
+            print("[OK] 相机已通过实际取帧预检，开始采集计时\n"
+                  f"第一张约在{display_duration(args.interval)}后自动保存。无需再按板子或输入命令。\n"
+                  "保持电脑唤醒、手机热点和USB连接，按Ctrl+C可停止。", flush=True)
             complete = None
             failures = []
+            next_wait_notice = started + 30
             while time.monotonic() - started < args.duration + 120:
                 event = device.event()
                 if event and event.get("event") == "complete":
@@ -267,6 +377,9 @@ def run(args, root: Path) -> int:
                           f"{byte_count if type(byte_count) is int else '?'} bytes", flush=True)
                 if event and event.get("event") == "ready":
                     raise RuntimeError("设备在采集期间重启：检查供电，已有图片保留，本轮验收不通过。")
+                if time.monotonic() >= next_wait_notice:
+                    print(f"[等待中] 已保存 {server.received_count}/{planned} 张，仍在自动采集，请保持窗口开启。", flush=True)
+                    next_wait_notice = time.monotonic() + 30
             elapsed = round(time.monotonic() - started, 2)
             success = bool(complete and elapsed >= args.duration and
                            server.received_count == planned and complete.get("planned") == planned and
@@ -282,7 +395,7 @@ def run(args, root: Path) -> int:
             with report_path.open("x", encoding="utf-8") as output:
                 json.dump(report, output, indent=2)
             print(f"{'[OK]' if success else '[FAIL]'} 本轮接收 {server.received_count}/{planned} 张；"
-                  f"记录：{report_path.relative_to(root)}", flush=True)
+                  f"\n照片文件夹：{root / 'captures'}\n本轮记录：{report_path}", flush=True)
             if server.last_error:
                 print(f"[WARN] 接收器诊断：{server.last_error}", flush=True)
             return 0 if success else 1

@@ -26,12 +26,12 @@ def parser() -> argparse.ArgumentParser:
 
 def bootstrap() -> int | None:
     if not (3, 10) <= sys.version_info[:2] <= (3, 13):
-        raise RuntimeError("请安装 Python 3.10–3.13（推荐3.12）；当前版本不在验证范围。")
+        raise RuntimeError("请按README安装 Python 3.10–3.13（新安装可用3.13）；当前版本不在支持范围。")
     environment = ROOT / ".venv"
     interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if Path(sys.prefix).resolve() != environment.resolve():
         if not interpreter.is_file():
-            print("正在创建项目独立 Python 环境……", flush=True)
+            print("正在自动准备运行环境，首次启动可能需要几分钟，请保持窗口开启……", flush=True)
             venv.create(environment, with_pip=True)
         return subprocess.call([str(interpreter), str(ROOT / "run.py"), *sys.argv[1:]], cwd=ROOT)
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
@@ -63,8 +63,12 @@ def main() -> int:
         result = bootstrap()
         if result is not None:
             return result
-        from scripts.launcher import run
-        return run(arguments, ROOT)
+        from scripts.launcher import run, UserCancelled
+        try:
+            return run(arguments, ROOT)
+        except UserCancelled:
+            print("已取消设置，本轮没有开始拍照；已有照片保留。")
+            return 0
     except KeyboardInterrupt:
         print("\n已停止采集。已保存图片保留。")
         return 130
