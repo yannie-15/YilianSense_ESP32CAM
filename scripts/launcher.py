@@ -127,6 +127,8 @@ class Device:
             if value and value.get("event") == event:
                 return value
             if value and value.get("event") == "error":
+                if value.get("code") == "camera_startup_failed":
+                    raise RuntimeError("相机在热点连接后的取帧预检失败；检查相机排线和供电后重试，本轮尚未开始。")
                 raise RuntimeError("设备拒绝操作，请确认烧录本版本、相机连接与参数范围。")
         raise RuntimeError(f"等待设备 {event} 超时：检查复位/IO0、热点2.4GHz、密码、局域网隔离和防火墙。")
 
@@ -190,6 +192,10 @@ def credentials() -> tuple[str, str]:
     return ssid, password
 
 
+def display_duration(seconds: int) -> str:
+    return f"{seconds // 60}分钟" if seconds % 60 == 0 else f"{seconds}秒"
+
+
 def run(args, root: Path) -> int:
     print("\nYilianSense ESP32-CAM v0.1.0 · Portable Local Capture", flush=True)
     if args.build:
@@ -230,21 +236,35 @@ def run(args, root: Path) -> int:
             if not server.ready_event.wait(5):
                 raise RuntimeError("设备尚未通过本地HTTP连通性检查；检查热点隔离与系统防火墙。")
             print("[OK] ESP32-CAM 已连接热点并通过收图地址预检", flush=True)
-            print(f"采集时长：{args.duration / 60:g}分钟\n采集间隔：{args.interval / 60:g}分钟\n"
+            print(f"采集时长：{display_duration(args.duration)}\n采集间隔：{display_duration(args.interval)}\n"
                   f"计划采集：{planned}张\n保存目录：captures/{datetime.now():%Y-%m-%d}/\n"
                   "第一张将在一个采集间隔后接收。采集中保持此终端、电脑和USB连接运行。", flush=True)
+            device.send("start")
+            device.wait("started", 30)
             started = time.monotonic()
             started_local = datetime.now().isoformat()
-            device.send("start")
-            device.wait("started", 10)
+            print("[OK] 相机已通过实际取帧预检，开始采集计时", flush=True)
             complete = None
+            failures = []
             while time.monotonic() - started < args.duration + 120:
                 event = device.event()
                 if event and event.get("event") == "complete":
                     complete = event
                     break
                 if event and event.get("event") == "failed":
-                    print(f"[WARN] 第{event.get('index', '?')}张采集/上传失败。", flush=True)
+                    index = event.get("index")
+                    status = event.get("http_status")
+                    code = event.get("code")
+                    safe_codes = {"wifi_disconnected", "camera_capture_failed", "upload_failed"}
+                    safe_code = code if isinstance(code, str) and code in safe_codes else "unknown"
+                    byte_count = event.get("bytes")
+                    failures.append({"index": index if type(index) is int else None,
+                                     "http_status": status if type(status) is int else None,
+                                     "code": safe_code,
+                                     "bytes": byte_count if type(byte_count) is int else None})
+                    print(f"[WARN] 第{index if type(index) is int else '?'}张采集/上传失败 · "
+                          f"{safe_code} · HTTP {status if type(status) is int else '?'} · "
+                          f"{byte_count if type(byte_count) is int else '?'} bytes", flush=True)
                 if event and event.get("event") == "ready":
                     raise RuntimeError("设备在采集期间重启：检查供电，已有图片保留，本轮验收不通过。")
             elapsed = round(time.monotonic() - started, 2)
@@ -254,7 +274,7 @@ def run(args, root: Path) -> int:
             report = {"version": "0.1.0", "started_local": started_local,
                       "duration_seconds": args.duration, "interval_seconds": args.interval,
                       "planned": planned, "received": server.received_count,
-                      "elapsed_seconds": elapsed, "passed": success}
+                      "elapsed_seconds": elapsed, "passed": success, "failures": failures}
             # No credentials, tokens, or raw serial logs enter the report.
             reports = root / "captures" / "reports"
             reports.mkdir(parents=True, exist_ok=True)

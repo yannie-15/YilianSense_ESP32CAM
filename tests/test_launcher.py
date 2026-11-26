@@ -264,9 +264,11 @@ class VirtualClock:
 
 
 class CaptureRunTests(unittest.TestCase):
-    def simulate(self, root, *, mode="success", receiver_ready=True, firmware="0.1.0"):
+    def simulate(self, root, *, mode="success", receiver_ready=True, firmware="0.1.0",
+                 startup_delay=0, failure_events=None):
         clock = VirtualClock()
-        state = SimpleNamespace(server=None, device=None)
+        failure_events = failure_events or {}
+        state = SimpleNamespace(server=None, device=None, clock=clock, waits=[])
 
         class FakeReceiver:
             def __init__(self, directory, **kwargs):
@@ -292,8 +294,11 @@ class CaptureRunTests(unittest.TestCase):
                 self.commands.append((command, fields))
 
             def wait(self, event, timeout, **kwargs):
+                state.waits.append((event, timeout))
                 if event == "ready":
                     return dict(protocol=launcher.PROTOCOL, event="ready", firmware=firmware)
+                if event == "started":
+                    clock.now += startup_delay
                 return dict(protocol=launcher.PROTOCOL, event=event)
 
             def event(self):
@@ -304,11 +309,13 @@ class CaptureRunTests(unittest.TestCase):
                 if mode == "restart" and self.index == 3:
                     return dict(protocol=launcher.PROTOCOL, event="ready", firmware="0.1.0")
                 clock.now += 240 if mode != "early" else 1
-                if not (mode == "missing" and self.index == 7):
+                if not ((mode == "missing" and self.index == 7) or self.index in failure_events):
                     state.server.received_count += 1
                 if self.index == 15:
-                    return dict(protocol=launcher.PROTOCOL, event="complete", succeeded=15,
-                                failed=0, planned=15, elapsed_ms=int(clock.now * 1000))
+                    return dict(protocol=launcher.PROTOCOL, event="complete", succeeded=15 - len(failure_events),
+                                failed=len(failure_events), planned=15, elapsed_ms=int(clock.now * 1000))
+                if self.index in failure_events:
+                    return dict(protocol=launcher.PROTOCOL, event="failed", **failure_events[self.index])
                 return None
 
             def close(self):
@@ -359,6 +366,42 @@ class CaptureRunTests(unittest.TestCase):
             self.assertEqual(report["received"], 14)
             self.assertFalse(report["passed"])
             self.assertTrue(state.device.closed)
+
+    def test_camera_startup_preflight_time_is_excluded_from_capture_elapsed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = self.simulate(root, startup_delay=20)
+            self.assertEqual(launcher.run(arguments(), root), 0)
+            self.assertEqual(state.clock.now, 3620)
+            report = self.report(root)
+            self.assertEqual(report["elapsed_seconds"], 3600)
+            self.assertEqual((report["received"], report["passed"]), (15, True))
+            self.assertIn(("started", 30), state.waits)
+
+    def test_failure_diagnostics_keep_only_typed_fields_and_known_codes(self):
+        secret = "fictional-private-value-must-never-appear"
+        failure_events = {
+            7: {"index": secret, "http_status": {"secret": secret}, "bytes": secret,
+                "code": "unknown-code-" + secret, "password": secret, "token": secret,
+                "detail": {"nested": secret}},
+            8: {"index": 8, "http_status": 503, "bytes": 1024, "code": "upload_failed",
+                "password": secret},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = self.simulate(root, failure_events=failure_events)
+            self.assertEqual(launcher.run(arguments(), root), 1)
+            report = self.report(root)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["received"], 13)
+            self.assertEqual(report["failures"], [
+                {"index": None, "http_status": None, "code": "unknown", "bytes": None},
+                {"index": 8, "http_status": 503, "code": "upload_failed", "bytes": 1024},
+            ])
+            output_and_report = state.output.getvalue() + json.dumps(report)
+            self.assertNotIn(secret, output_and_report)
+            self.assertNotIn("unknown-code-", output_and_report)
+            self.assertIn("upload_failed", state.output.getvalue())
 
     def test_early_completion_is_not_an_hour_long_acceptance_pass(self):
         with tempfile.TemporaryDirectory() as directory:

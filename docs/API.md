@@ -10,7 +10,7 @@
 | --- | --- |
 | hello | ready，包含firmware、device_id、camera_ready |
 | configure | 接收ssid/password/receiver_url/token/duration_seconds/interval_seconds；返回configured |
-| start | 仅在相机、热点及接收器预检就绪后接受；返回started，开始计时 |
+| start | 热点及接收器就绪后重建相机管线、最多两次试取JPEG；成功返回started并开始计时，失败camera_startup_failed |
 | stop | 停止、释放帧缓冲、关闭Wi-Fi并清理RAM会话，返回stopped |
 
 `receiver_url` 为 `http://<本机IPv4>:<自动选择端口>`，不带路径。凭证只经USB发送，不接受CLI参数或源码配置。设备连接热点后产生 `connected`，成功POST接收器 `/hello` 后产生 `reachable`。采集进度事件为 `captured` 或 `failed`，带从1开始的 `sequence`/`index`。运行结束 `complete` 携带 `planned`、`succeeded`、`failed`。错误只发送有限错误码，不回显输入。

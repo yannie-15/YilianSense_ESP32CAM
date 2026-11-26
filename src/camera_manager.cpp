@@ -176,6 +176,49 @@ bool CameraManager::initializeOnce() {
   return true;
 }
 
+bool CameraManager::prepareSession() {
+  if (camera_mutex_ == nullptr ||
+      xSemaphoreTake(camera_mutex_, pdMS_TO_TICKS(500)) != pdTRUE) {
+    setLastError("camera_startup_busy");
+    return false;
+  }
+
+  // On ESP32-CAM, the initial Wi-Fi setup can leave an already initialized
+  // camera pipeline unable to supply frames. Rebuild it after network setup,
+  // rather than spending the first scheduled captures waiting for recovery.
+  setInitialized(false);
+  if (!initializeOnce()) {
+    next_retry_ms_ = millis() + YILIAN_CAMERA_RETRY_MIN_MS;
+    xSemaphoreGive(camera_mutex_);
+    return false;
+  }
+  g_metrics.recordCameraReinitialization();
+
+  bool verified = false;
+  // esp_camera_fb_get has a bounded 4-second wait in the pinned driver.
+  // Two attempts allow a warm-up frame to be missed without an unbounded
+  // startup retry loop. Every acquired frame is returned on every path.
+  for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+    delay(100);
+    camera_fb_t* frame = esp_camera_fb_get();
+    if (frame == nullptr) continue;
+    const bool jpeg = frame->format == PIXFORMAT_JPEG && frame->len >= 4 &&
+                      frame->buf[0] == 0xFF && frame->buf[1] == 0xD8 &&
+                      frame->buf[frame->len - 2] == 0xFF &&
+                      frame->buf[frame->len - 1] == 0xD9;
+    esp_camera_fb_return(frame);
+    if (jpeg) {
+      verified = true;
+      break;
+    }
+  }
+  if (!verified) {
+    requestRecovery("camera_startup_frame_failed");
+  }
+  xSemaphoreGive(camera_mutex_);
+  return verified;
+}
+
 bool CameraManager::applySettingsToSensor(
     sensor_t* sensor, const CameraSettings& settings) const {
   if (sensor == nullptr) {

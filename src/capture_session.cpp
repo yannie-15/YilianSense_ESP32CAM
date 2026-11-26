@@ -115,8 +115,8 @@ void CaptureSession::handleCommand(char* line) {
       error("already_running");
     } else if (!configured_ || !reachable_ || !wifi_.staConnected()) {
       error("receiver_not_ready");
-    } else if (!camera_.initialized()) {
-      error("camera_unavailable");
+    } else if (!camera_.prepareSession()) {
+      error("camera_startup_failed");
     } else {
       running_ = true;
       started_ms_ = millis();

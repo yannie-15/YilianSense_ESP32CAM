@@ -48,6 +48,9 @@ class CameraManager {
  public:
   bool begin();
   void service();
+  // Restart the capture pipeline after Wi-Fi setup, and verify a real JPEG
+  // before a timed session starts. Probe frames are returned, never uploaded.
+  bool prepareSession();
 
   AcquiredFrame acquireFrame(uint32_t timeout_ms);
   void releaseFrame(camera_fb_t* frame);
