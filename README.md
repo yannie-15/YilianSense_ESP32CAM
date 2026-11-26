@@ -7,12 +7,12 @@
 ## 三步启动
 
 ```bash
-git clone https://github.com/yannie-15/YilianSense_ESP32CAM.git
+git clone --branch codex/release-v0.1.0-portable https://github.com/yannie-15/YilianSense_ESP32CAM.git
 cd YilianSense_ESP32CAM
 python run.py
 ```
 
-私有仓库需要先获得 GitHub 访问权限。如果系统使用 `python3` 命令，请将上述 `python` 换为 `python3`。
+当前使用发布候选分支 `codex/release-v0.1.0-portable`，主分支尚未合并本轮改动。私有仓库需要先获得 GitHub 访问权限。如果系统使用 `python3` 命令，请将上述 `python` 换为 `python3`。
 
 首次准备：
 
