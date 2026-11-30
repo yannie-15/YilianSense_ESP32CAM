@@ -8,8 +8,12 @@
 
 namespace yilian {
 
-// USB configuration and the bounded local JPEG capture session. Credentials
-// live only in RAM; the portable firmware does not expose an HTTP server.
+// USB configuration and the bounded local JPEG capture session.
+//
+// Credentials and the capture plan are persisted in NVS so the board can run
+// standalone: after it is unplugged from the PC and powered from an external
+// 5V supply, it reconnects to the hotspot and resumes the same session on its
+// own. The host only needs to keep its HTTP receiver running.
 class CaptureSession {
  public:
   CaptureSession(CameraManager& camera, WifiManager& wifi)
@@ -22,6 +26,7 @@ class CaptureSession {
   void readSerial();
   void handleCommand(char* line);
   void configure(JsonDocument& request);
+  bool startSession();
   void probeReceiver();
   void captureDueFrame();
   void sendPendingFrame();
@@ -31,6 +36,10 @@ class CaptureSession {
   void error(const char* code, int http_status = 0);
   int post(const char* path, uint8_t* body, size_t length,
            const char* content_type, uint32_t sequence = 0);
+
+  void loadPersistedConfig();
+  void persistConfig(const char* ssid, const char* password);
+  void clearPersistedConfig();
 
   CameraManager& camera_;
   WifiManager& wifi_;
@@ -44,9 +53,12 @@ class CaptureSession {
   bool probe_pending_ = false;
   bool reachable_ = false;
   bool running_ = false;
+  // Set when the plan was restored from NVS at boot: capture starts by itself
+  // as soon as the receiver probe succeeds, with no USB command required.
+  bool autostart_pending_ = false;
   uint32_t duration_seconds_ = 3600;
-  uint32_t interval_seconds_ = 240;
-  uint32_t planned_ = 15;
+  uint32_t interval_seconds_ = 20;
+  uint32_t planned_ = 180;
   uint32_t sequence_ = 1;
   uint32_t succeeded_ = 0;
   uint32_t failed_ = 0;
@@ -54,5 +66,8 @@ class CaptureSession {
   camera_fb_t* pending_frame_ = nullptr;
   uint8_t send_attempts_ = 0;
   uint32_t next_send_ms_ = 0;
+  // Retry cadence for the boot-restored plan while the host receiver is not
+  // reachable yet (for example the PC is still starting up).
+  uint32_t next_probe_ms_ = 0;
 };
 }  // namespace yilian

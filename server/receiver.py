@@ -264,7 +264,13 @@ class CaptureServer:
                     self._reply(409, {"ok": False, "error": "Capture plan mismatch"})
                     return
                 # Retain only bounded, non-secret metadata, never an arbitrary body.
+                # Each /hello opens a new session: a board that rebooted (for
+                # example after being switched from USB to an external supply)
+                # restarts its sequence at 1, so the previous map is cleared to
+                # keep retry-idempotency without rejecting the new run.
                 with owner._lock:
+                    owner._captures.clear()
+                    owner.complete_event.clear()
                     owner.hello_info = {
                         key: str(information.get(key, ""))[:128]
                         for key in ("device_id", "firmware")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import getpass
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
@@ -129,6 +130,10 @@ def select_port(requested: str | None) -> str:
 
 
 class Device:
+    # Class-level default: instances built with __new__ (tests, recovered
+    # handles) and fakes are still treated as "serial connected".
+    lost = False
+
     def __init__(self, port: str):
         try:
             # Keep RTS/DTR inactive: opening a monitor must not hold EN/boot low.
@@ -140,14 +145,30 @@ class Device:
         except serial.SerialException as error:
             raise RuntimeError("无法打开串口：关闭串口监视器，检查权限/驱动（Linux需dialout组）。") from error
         self.buffer = bytearray()
+        # Set once the port disappears (for example when the board is switched
+        # from USB power to a standalone supply). Capture continues on the board.
+        self.lost = False
 
-    def send(self, command: str, **values) -> None:
+    def send(self, command: str, **values) -> bool:
+        if self.lost:
+            return False
         payload = json.dumps({"command": command, **values}, ensure_ascii=True).encode("ascii") + b"\n"
-        self.serial.write(payload)
-        self.serial.flush()
+        try:
+            self.serial.write(payload)
+            self.serial.flush()
+            return True
+        except (OSError, serial.SerialException):
+            self.lost = True
+            return False
 
     def event(self) -> dict | None:
-        self.buffer.extend(self.serial.read(max(1, min(self.serial.in_waiting, 4096))))
+        if self.lost:
+            return None
+        try:
+            self.buffer.extend(self.serial.read(max(1, min(self.serial.in_waiting, 4096))))
+        except (OSError, serial.SerialException):
+            self.lost = True
+            return None
         if len(self.buffer) > 16384:
             self.buffer.clear()
         while b"\n" in self.buffer:
@@ -191,9 +212,20 @@ class Device:
 
     def close(self) -> None:
         try:
-            self.send("stop")
+            if not self.lost:
+                self.send("stop")
+        except (OSError, serial.SerialException):
+            pass
         finally:
-            self.serial.close()
+            try:
+                self.serial.close()
+            except (OSError, serial.SerialException):
+                pass
+
+
+def address_is_local(address: str) -> bool:
+    """True when this PC still owns that hotspot IPv4 (adapter may have moved)."""
+    return address in [ip for _, ip in network_candidates()]
 
 
 def find_reconnected_port() -> str:
@@ -233,6 +265,36 @@ def connect_device(port: str) -> Device:
             raise RuntimeError("板子里的程序与本项目不匹配。请运行 python run.py，按BOOT/RESET提示重新安装。")
         print("[OK] 板子已启动并与电脑连接成功", flush=True)
         return device
+
+
+def firmware_fingerprint(root: Path) -> str:
+    """Hash of the firmware sources, used to skip pointless re-flashing."""
+    digest = hashlib.sha256()
+    for pattern in ("platformio.ini", "src/*", "include/*"):
+        for path in sorted(root.glob(pattern)):
+            if path.is_file():
+                digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+                digest.update(b"\0")
+                digest.update(path.read_bytes())
+                digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def firmware_is_current(root: Path) -> bool:
+    stamp = root / ".pio" / "yilian_firmware.sha256"
+    try:
+        return stamp.read_text(encoding="utf-8").strip() == firmware_fingerprint(root)
+    except OSError:
+        return False
+
+
+def mark_firmware_uploaded(root: Path) -> None:
+    stamp = root / ".pio" / "yilian_firmware.sha256"
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(firmware_fingerprint(root), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def build(root: Path, port: str | None = None) -> str | None:
@@ -317,10 +379,31 @@ def run(args, root: Path) -> int:
         print("USB转串口候选已发现；设备型号需烧录握手后确认。")
         return 0
     if not args.skip_upload:
+        force = getattr(args, "force_upload", False)
+        if force or not firmware_is_current(root):
+            port = build(root, port) or port
+            mark_firmware_uploaded(root)
+        else:
+            print("[OK] 固件没有改动，跳过重新烧录（要强制重烧请加 --force-upload）", flush=True)
+    try:
+        device = connect_device(port)
+    except RuntimeError:
+        # The board may have been erased or still runs an older build; flash
+        # once automatically instead of dead-ending on a version mismatch.
+        if args.skip_upload:
+            raise
+        print("[WARN] 板子未响应或固件不匹配，正在重新烧录固件……", flush=True)
         port = build(root, port) or port
-    device = connect_device(port)
+        mark_firmware_uploaded(root)
+        device = connect_device(port)
     try:
         ssid, password = credentials()
+        # The hotspot adapter can change address (or drop) while the wizard is
+        # running; binding to a stale value raises WinError 10049. Re-detect
+        # before the receiver is opened.
+        if not address_is_local(address):
+            print("[WARN] 电脑热点地址已变化，正在重新检测 Wi-Fi 网卡……", flush=True)
+            address = select_address(args.bind)
         from server.receiver import CaptureServer
         planned = args.duration // args.interval
         token = secrets.token_hex(32)
@@ -330,6 +413,7 @@ def run(args, root: Path) -> int:
                            host=address, port=0, on_capture=received) as server:
             print("[OK] 本地接收服务已启动", flush=True)
             try:
+                # 首先通过 USB 串口发送 configure 命令，让 ESP32 连接 WiFi
                 device.send("configure", ssid=ssid, password=password,
                             receiver_url=f"http://{address}:{server.port}", token=token,
                             duration_seconds=args.duration, interval_seconds=args.interval)
@@ -352,11 +436,13 @@ def run(args, root: Path) -> int:
             started_local = datetime.now().isoformat()
             print("[OK] 相机已通过实际取帧预检，开始采集计时\n"
                   f"第一张约在{display_duration(args.interval)}后自动保存。无需再按板子或输入命令。\n"
-                  "保持电脑唤醒、手机热点和USB连接，按Ctrl+C可停止。", flush=True)
+                  "可以拔掉USB，用充电宝或充电头给板子单独供电：板子会从已保存的计划\n"
+                  "自动重连热点并继续拍照。请保持电脑唤醒、热点开启，按Ctrl+C可停止。", flush=True)
             complete = None
             failures = []
             next_wait_notice = started + 30
-            while time.monotonic() - started < args.duration + 120:
+            serial_notice_shown = False
+            while time.monotonic() - started < args.duration + 900:
                 event = device.event()
                 if event and event.get("event") == "complete":
                     complete = event
@@ -375,15 +461,39 @@ def run(args, root: Path) -> int:
                     print(f"[WARN] 第{index if type(index) is int else '?'}张采集/上传失败 · "
                           f"{safe_code} · HTTP {status if type(status) is int else '?'} · "
                           f"{byte_count if type(byte_count) is int else '?'} bytes", flush=True)
-                if event and event.get("event") == "ready":
-                    raise RuntimeError("设备在采集期间重启：检查供电，已有图片保留，本轮验收不通过。")
+                if event and event.get("event") == "ready" and complete is None:
+                    # The board rebooted (e.g. switched to external power). It
+                    # reloads the saved plan and resumes on its own, so restart
+                    # the local countdown instead of failing the run.
+                    started = time.monotonic()
+                    print("[提示] 板子重新启动，已自动续拍；接收计数从 0 重新开始。", flush=True)
+                    next_wait_notice = started + 30
+                lost = getattr(device, "lost", False)
+                if lost and not serial_notice_shown:
+                    serial_notice_shown = True
+                    print("[OK] USB串口已断开，程序改为按接收数量统计；板子仍在独立拍照。", flush=True)
+                # Only a missing serial link lets arrivals alone end the run; on
+                # a live link the board's own "complete" event is the authority,
+                # so a saved-but-unacknowledged image still fails acceptance.
+                if (complete is None and lost and server.received_count >= planned
+                        and time.monotonic() - started >= args.duration):
+                    break
+                if lost:
+                    time.sleep(0.5)
                 if time.monotonic() >= next_wait_notice:
                     print(f"[等待中] 已保存 {server.received_count}/{planned} 张，仍在自动采集，请保持窗口开启。", flush=True)
                     next_wait_notice = time.monotonic() + 30
             elapsed = round(time.monotonic() - started, 2)
-            success = bool(complete and elapsed >= args.duration and
-                           server.received_count == planned and complete.get("planned") == planned and
-                           complete.get("succeeded") == planned and complete.get("failed") == 0)
+            if getattr(device, "lost", False):
+                # The board runs on its own supply without any serial feedback,
+                # so acceptance rests on the images that actually arrived.
+                success = bool(server.received_count == planned and elapsed >= args.duration)
+            else:
+                complete_ok = complete is not None and (
+                    complete.get("planned") == planned and complete.get("succeeded") == planned
+                    and complete.get("failed") == 0)
+                success = bool(server.received_count == planned and elapsed >= args.duration
+                               and complete_ok)
             report = {"version": "0.1.0", "started_local": started_local,
                       "duration_seconds": args.duration, "interval_seconds": args.interval,
                       "planned": planned, "received": server.received_count,

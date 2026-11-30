@@ -1,15 +1,18 @@
 #include "capture_session.h"
 
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFiClient.h>
 #include <cstring>
 
 #include "app_config.h"
 #include "device_identity.h"
+#include "log.h"
 
 namespace yilian {
 namespace {
 constexpr char kProtocol[] = "yiliansense/1";
+constexpr char kPrefsNamespace[] = "yilian";
 constexpr uint8_t kMaxSendAttempts = 3;
 
 void wipe(char* buffer, size_t size) {
@@ -53,9 +56,17 @@ bool receiverAddress(const char* raw, String& normalized) {
   }
   return port.toInt() > 0 && port.toInt() <= 65535;
 }
+
+bool validPlan(uint32_t duration, uint32_t interval) {
+  return interval >= 2 && duration >= interval && duration <= 86400U &&
+         duration / interval <= 1000U;
+}
 }  // namespace
 
-void CaptureSession::begin() { ready(); }
+void CaptureSession::begin() {
+  ready();
+  loadPersistedConfig();
+}
 
 void CaptureSession::ready() {
   StaticJsonDocument<256> event;
@@ -72,6 +83,71 @@ void CaptureSession::error(const char* code, int http_status) {
   event["code"] = code;
   if (http_status != 0) event["http_status"] = http_status;
   emit(event);
+}
+
+void CaptureSession::loadPersistedConfig() {
+  if (configured_ || running_) return;
+  Preferences prefs;
+  if (!prefs.begin(kPrefsNamespace, true)) return;
+  const String firmware = prefs.getString("fw", "");
+  const String ssid = prefs.getString("ssid", "");
+  const String password = prefs.getString("pass", "");
+  const String token = prefs.getString("token", "");
+  const String url = prefs.getString("url", "");
+  const uint32_t duration = prefs.getUInt("dur", 0);
+  const uint32_t interval = prefs.getUInt("itv", 0);
+  prefs.end();
+
+  if (firmware != YILIAN_FIRMWARE_VERSION) return;
+  if (ssid.length() == 0 || ssid.length() > 32 ||
+      password.length() < 8 || password.length() > 63 ||
+      !safeToken(token.c_str()) || !validPlan(duration, interval)) {
+    return;
+  }
+  String address;
+  if (!receiverAddress(url.c_str(), address)) return;
+
+  wipe(token_, sizeof(token_));
+  strlcpy(token_, token.c_str(), sizeof(token_));
+  strlcpy(receiver_url_, address.c_str(), sizeof(receiver_url_));
+  duration_seconds_ = duration;
+  interval_seconds_ = interval;
+  planned_ = duration / interval;
+  sequence_ = 1;
+  succeeded_ = failed_ = 0;
+  configured_ = true;
+  reachable_ = false;
+  connected_reported_ = false;
+  probe_pending_ = true;
+  autostart_pending_ = true;
+  wifi_.configure(ssid.c_str(), password.c_str());
+  YILIAN_LOGI("session", "Restored saved plan: %lu frames every %lus",
+              static_cast<unsigned long>(planned_),
+              static_cast<unsigned long>(interval_seconds_));
+}
+
+void CaptureSession::persistConfig(const char* ssid, const char* password) {
+  Preferences prefs;
+  if (!prefs.begin(kPrefsNamespace, false)) {
+    YILIAN_LOGW("session", "Cannot open NVS; standalone restart unavailable");
+    return;
+  }
+  prefs.putString("fw", YILIAN_FIRMWARE_VERSION);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", password);
+  prefs.putString("token", token_);
+  prefs.putString("url", receiver_url_);
+  prefs.putUInt("dur", duration_seconds_);
+  prefs.putUInt("itv", interval_seconds_);
+  prefs.end();
+  YILIAN_LOGI("session", "Plan saved to NVS; board can resume after power loss");
+}
+
+void CaptureSession::clearPersistedConfig() {
+  Preferences prefs;
+  if (!prefs.begin(kPrefsNamespace, false)) return;
+  prefs.clear();
+  prefs.end();
 }
 
 void CaptureSession::readSerial() {
@@ -111,24 +187,7 @@ void CaptureSession::handleCommand(char* line) {
   } else if (strcmp(command, "configure") == 0) {
     configure(request);
   } else if (strcmp(command, "start") == 0) {
-    if (running_) {
-      error("already_running");
-    } else if (!configured_ || !reachable_ || !wifi_.staConnected()) {
-      error("receiver_not_ready");
-    } else if (!camera_.prepareSession()) {
-      error("camera_startup_failed");
-    } else {
-      running_ = true;
-      started_ms_ = millis();
-      sequence_ = 1;
-      succeeded_ = failed_ = 0;
-      StaticJsonDocument<192> event;
-      event["event"] = "started";
-      event["planned"] = planned_;
-      event["duration_seconds"] = duration_seconds_;
-      event["interval_seconds"] = interval_seconds_;
-      emit(event);
-    }
+    startSession();
   } else if (strcmp(command, "stop") == 0) {
     finishSession(true);
   } else {
@@ -136,10 +195,39 @@ void CaptureSession::handleCommand(char* line) {
   }
 }
 
-void CaptureSession::configure(JsonDocument& request) {
+bool CaptureSession::startSession() {
   if (running_) {
     error("already_running");
-    return;
+    return false;
+  }
+  if (!configured_ || !reachable_ || !wifi_.staConnected()) {
+    error("receiver_not_ready");
+    return false;
+  }
+  if (!camera_.prepareSession()) {
+    error("camera_startup_failed");
+    return false;
+  }
+  running_ = true;
+  autostart_pending_ = false;
+  started_ms_ = millis();
+  sequence_ = 1;
+  succeeded_ = failed_ = 0;
+  StaticJsonDocument<192> event;
+  event["event"] = "started";
+  event["planned"] = planned_;
+  event["duration_seconds"] = duration_seconds_;
+  event["interval_seconds"] = interval_seconds_;
+  emit(event);
+  return true;
+}
+
+void CaptureSession::configure(JsonDocument& request) {
+  if (running_) {
+    // A plan restored from NVS may still be running (the board resumed by
+    // itself after a power cycle). An explicit configure always starts a new
+    // session, so stop the old one instead of rejecting the command.
+    finishSession(true);
   }
   if (!request["ssid"].is<const char*>() ||
       !request["password"].is<const char*>() ||
@@ -156,18 +244,19 @@ void CaptureSession::configure(JsonDocument& request) {
   const char* password = request["password"];
   const char* token = request["token"];
   const uint32_t duration = request["duration_seconds"] | 3600U;
-  const uint32_t interval = request["interval_seconds"] | 240U;
+  const uint32_t interval = request["interval_seconds"] | 20U;
   String address;
   if (strlen(ssid) == 0 || strlen(ssid) > 32 || strlen(password) < 8 ||
       strlen(password) > 63 || !safeToken(token) ||
-      !receiverAddress(request["receiver_url"], address) || interval < 2 ||
-      duration < interval || duration > 86400U || duration / interval > 1000U) {
+      !receiverAddress(request["receiver_url"], address) ||
+      !validPlan(duration, interval)) {
     error("invalid_configuration");
     return;
   }
   configured_ = false;
   reachable_ = false;
   connected_reported_ = false;
+  autostart_pending_ = false;
   wipe(token_, sizeof(token_));
   strlcpy(token_, token, sizeof(token_));
   strlcpy(receiver_url_, address.c_str(), sizeof(receiver_url_));
@@ -179,6 +268,8 @@ void CaptureSession::configure(JsonDocument& request) {
   wifi_.configure(ssid, password);
   configured_ = true;
   probe_pending_ = true;
+  // Persist so an unplugged, externally powered board can resume by itself.
+  persistConfig(ssid, password);
   StaticJsonDocument<192> event;
   event["event"] = "configured";
   event["planned"] = planned_;
@@ -224,6 +315,10 @@ void CaptureSession::probeReceiver() {
   StaticJsonDocument<128> event;
   event["event"] = "reachable";
   emit(event);
+  if (autostart_pending_) {
+    YILIAN_LOGI("session", "Saved plan detected; resuming capture without host");
+    startSession();
+  }
 }
 
 void CaptureSession::captureDueFrame() {
@@ -282,6 +377,9 @@ void CaptureSession::finishSession(bool stopped) {
   event["succeeded"] = succeeded_;
   event["failed"] = failed_;
   emit(event);
+  // A finished or cancelled run must not restart on the next power-up.
+  clearPersistedConfig();
+  autostart_pending_ = false;
   reset();
 }
 
@@ -292,6 +390,7 @@ void CaptureSession::reset() {
   }
   running_ = configured_ = probe_pending_ = reachable_ = false;
   connected_reported_ = false;
+  autostart_pending_ = false;
   wipe(token_, sizeof(token_));
   wipe(receiver_url_, sizeof(receiver_url_));
   wifi_.clear();
@@ -309,7 +408,16 @@ void CaptureSession::service() {
   } else if (!wifi_.staConnected()) {
     connected_reported_ = false;
   }
-  if (wifi_.staConnected() && probe_pending_) probeReceiver();
+  if (wifi_.staConnected() && probe_pending_) {
+    probeReceiver();
+    next_probe_ms_ = millis() + 15000;
+  } else if (wifi_.staConnected() && autostart_pending_ && !reachable_ &&
+             static_cast<int32_t>(millis() - next_probe_ms_) >= 0) {
+    // Boot-restored plan: keep looking for the host receiver instead of
+    // giving up after a single failed probe.
+    probeReceiver();
+    next_probe_ms_ = millis() + 15000;
+  }
   if (!running_) return;
   if (pending_frame_ != nullptr) {
     if (static_cast<int32_t>(millis() - next_send_ms_) >= 0) sendPendingFrame();

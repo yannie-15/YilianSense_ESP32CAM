@@ -29,10 +29,10 @@ def wire_event(name, **fields):
 
 
 class BootstrapTests(unittest.TestCase):
-    def test_default_schedule_is_one_hour_fifteen_images(self):
+    def test_default_schedule_is_one_hour_one_frame_every_twenty_seconds(self):
         args = entry.parser().parse_args([])
-        self.assertEqual((args.duration, args.interval), (3600, 240))
-        self.assertEqual(args.duration // args.interval, 15)
+        self.assertEqual((args.duration, args.interval), (3600, 20))
+        self.assertEqual(args.duration // args.interval, 180)
 
     def test_outside_environment_creates_local_venv_and_relaunches(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -250,8 +250,9 @@ class DeviceProtocolTests(unittest.TestCase):
         self.assertTrue(sent.endswith(b"\n"))
         self.assertEqual(output.getvalue(), "")
         device.serial.write.side_effect = OSError("unplugged")
-        with self.assertRaises(OSError):
-            device.close()
+        # An unplugged board must not crash shutdown; the link is just marked lost.
+        device.close()
+        self.assertTrue(device.lost)
         device.serial.close.assert_called_once()
 
 
@@ -308,11 +309,13 @@ class CaptureRunTests(unittest.TestCase):
                     clock.now += 1200
                     return None
                 if mode == "restart" and self.index == 3:
+                    # Board rebooted on its own power: new receiver session.
+                    state.server.received_count = 0
                     return dict(protocol=launcher.PROTOCOL, event="ready", firmware="0.1.0")
                 clock.now += 240 if mode != "early" else 1
                 if not ((mode == "missing" and self.index == 7) or self.index in failure_events):
                     state.server.received_count += 1
-                if self.index == 15:
+                if (state.server.received_count == 15 if mode == "restart" else self.index == 15):
                     return dict(protocol=launcher.PROTOCOL, event="complete", succeeded=15 - len(failure_events),
                                 failed=len(failure_events), planned=15, elapsed_ms=int(clock.now * 1000))
                 if self.index in failure_events:
@@ -412,12 +415,14 @@ class CaptureRunTests(unittest.TestCase):
             self.assertEqual(launcher.run(arguments(), root), 1)
             self.assertFalse(self.report(root)["passed"])
 
-    def test_restart_stops_run_and_closes_both_resources(self):
+    def test_restart_auto_resumes_and_still_completes_the_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state = self.simulate(root, mode="restart")
-            with self.assertRaisesRegex(RuntimeError, "重启"):
-                launcher.run(arguments(), root)
+            self.assertEqual(launcher.run(arguments(), root), 0)
+            self.assertIn("自动续拍", state.output.getvalue())
+            report = self.report(root)
+            self.assertEqual((report["planned"], report["received"], report["passed"]), (15, 15, True))
             self.assertTrue(state.device.closed)
             self.assertTrue(state.server.closed)
 
